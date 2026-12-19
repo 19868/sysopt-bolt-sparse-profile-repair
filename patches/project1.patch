@@ -1,0 +1,606 @@
+diff --git a/bolt/include/bolt/Passes/SparseProfileRepair.h b/bolt/include/bolt/Passes/SparseProfileRepair.h
+new file mode 100644
+index 0000000..3c2460b
+--- /dev/null
++++ b/bolt/include/bolt/Passes/SparseProfileRepair.h
+@@ -0,0 +1,27 @@
++//===- SparseProfileRepair.h - Sparse profile repair ------------*- C++ -*-===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++#ifndef BOLT_PASSES_SPARSE_PROFILE_REPAIR_H
++#define BOLT_PASSES_SPARSE_PROFILE_REPAIR_H
++
++#include "bolt/Passes/BinaryPasses.h"
++
++namespace llvm {
++namespace bolt {
++
++class SparseProfileRepair : public BinaryFunctionPass {
++public:
++  SparseProfileRepair() : BinaryFunctionPass(false) {}
++  const char *getName() const override { return "sparse-profile-repair"; }
++  Error runOnFunctions(BinaryContext &BC) override;
++};
++
++} // namespace bolt
++} // namespace llvm
++
++#endif
+diff --git a/bolt/lib/Passes/CMakeLists.txt b/bolt/lib/Passes/CMakeLists.txt
+index a7514d4..1bd176d 100644
+--- a/bolt/lib/Passes/CMakeLists.txt
++++ b/bolt/lib/Passes/CMakeLists.txt
+@@ -38,6 +38,7 @@ add_llvm_library(LLVMBOLTPasses
+   ReorderFunctions.cpp
+   ReorderData.cpp
+   ShrinkWrapping.cpp
++  SparseProfileRepair.cpp
+   SplitFunctions.cpp
+   StackAllocationAnalysis.cpp
+   StackAvailableExpressions.cpp
+diff --git a/bolt/lib/Passes/SparseProfileRepair.cpp b/bolt/lib/Passes/SparseProfileRepair.cpp
+new file mode 100644
+index 0000000..b67e368
+--- /dev/null
++++ b/bolt/lib/Passes/SparseProfileRepair.cpp
+@@ -0,0 +1,391 @@
++//===- SparseProfileRepair.cpp - Sparse profile repair --------------------===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++#include "bolt/Passes/SparseProfileRepair.h"
++#include "llvm/ADT/DenseMap.h"
++#include "llvm/ADT/SmallVector.h"
++#include "llvm/Support/MathExtras.h"
++#include <cmath>
++
++using namespace llvm;
++
++namespace opts {
++extern cl::OptionCategory BoltOptCategory;
++static cl::opt<bool>
++    RepairSparseProfile("repair-sparse-profile",
++                        cl::desc("repair sparse branch profiles"),
++                        cl::init(false), cl::cat(BoltOptCategory));
++static cl::opt<double> SparseRepairGapThreshold(
++    "sparse-repair-gap-threshold",
++    cl::desc("minimum weighted CFG gap for sparse profile repair"),
++    cl::init(0.05), cl::cat(BoltOptCategory));
++static cl::opt<double>
++    SparseRepairDamping("sparse-repair-damping",
++                        cl::desc("sparse repair damping factor"), cl::init(1.0),
++                        cl::cat(BoltOptCategory));
++static cl::opt<unsigned>
++    SparseRepairMaxIters("sparse-repair-max-iters",
++                         cl::desc("maximum sparse repair iterations"),
++                         cl::init(6), cl::cat(BoltOptCategory));
++static cl::opt<bool> SparseRepairProtectSplit(
++    "sparse-repair-protect-split",
++    cl::desc("keep uncertain zero-count blocks in the main fragment"),
++    cl::init(true), cl::cat(BoltOptCategory));
++static cl::opt<double> SparseRepairUncertainRatio(
++    "sparse-repair-uncertain-ratio",
++    cl::desc("unexplained predecessor flow ratio for split protection"),
++    cl::init(0.15), cl::cat(BoltOptCategory));
++static cl::opt<uint64_t> SparseRepairProtectMinCount(
++    "sparse-repair-protect-min-count",
++    cl::desc("minimum observed block count and predecessor gap for protection"),
++    cl::init(64), cl::cat(BoltOptCategory));
++static cl::opt<bool> SparseRepairRequireRejoin(
++    "sparse-repair-require-rejoin",
++    cl::desc("require a path of at most two edges back to a hot block"),
++    cl::init(true), cl::cat(BoltOptCategory));
++static cl::opt<uint64_t> SparseRepairMaxProtectBlockBytes(
++    "sparse-repair-max-protect-block-bytes",
++    cl::desc("maximum estimated size of a protected block"), cl::init(128),
++    cl::cat(BoltOptCategory));
++static cl::opt<double> SparseRepairMaxProtectRatio(
++    "sparse-repair-max-protect-ratio",
++    cl::desc("maximum protected bytes as a fraction of hot bytes"),
++    cl::init(0.15), cl::cat(BoltOptCategory));
++} // namespace opts
++
++namespace llvm {
++namespace bolt {
++namespace {
++
++struct BlockFlow {
++  uint64_t In = 0;
++  uint64_t Out = 0;
++  uint64_t Observed = 0;
++  bool Ordinary = false;
++  bool Candidate = false;
++};
++
++struct RepairStats {
++  uint64_t Edges = 0;
++  uint64_t Blocks = 0;
++  uint64_t Protected = 0;
++};
++
++class FunctionRepair {
++  BinaryFunction &BF;
++  DenseMap<const BinaryBasicBlock *, BlockFlow> Flow;
++  uint64_t Ceiling = 0;
++  uint64_t MaxObservedBlock = 0;
++  RepairStats Stats;
++
++  uint64_t damp(uint64_t Gap) const {
++    // Keep estimates below the largest original observation of this function.
++    return static_cast<uint64_t>(std::min<long double>(
++        Ceiling, Gap * static_cast<long double>(opts::SparseRepairDamping)));
++  }
++
++  void raise(BinaryBasicBlock &BB) {
++    const BlockFlow &F = Flow[&BB];
++    const uint64_t Count = std::min(Ceiling, std::max(F.In, F.Out));
++    if (Count > BB.getKnownExecutionCount())
++      BB.setExecutionCount(Count);
++  }
++
++  void add(BinaryBasicBlock &U, BinaryBasicBlock &V, uint64_t Count) {
++    assert(Count && U.getBranchInfo(V).Count == 0);
++    U.setSuccessorBranchInfo(V, Count, BinaryBasicBlock::COUNT_INFERRED);
++    Flow[&U].Out = SaturatingAdd(Flow[&U].Out, Count);
++    Flow[&V].In = SaturatingAdd(Flow[&V].In, Count);
++    raise(U);
++    raise(V);
++    ++Stats.Edges;
++  }
++
++  bool fillForward(BinaryBasicBlock &U);
++  bool fillBackward(BinaryBasicBlock &V);
++  bool bridge(BinaryBasicBlock &B);
++  void protectSplit();
++
++public:
++  explicit FunctionRepair(BinaryFunction &BF);
++  bool shouldRepair() const;
++  RepairStats run();
++};
++
++FunctionRepair::FunctionRepair(BinaryFunction &BF) : BF(BF) {
++  const MCPlusBuilder &MIB = *BF.getBinaryContext().MIB;
++  Flow.reserve(BF.size());
++  for (BinaryBasicBlock &BB : BF) {
++    BlockFlow &F = Flow[&BB];
++    F.Observed = BB.getKnownExecutionCount();
++    MaxObservedBlock = std::max(MaxObservedBlock, F.Observed);
++    Ceiling = std::max(Ceiling, F.Observed);
++    F.Candidate = !BF.isEntryPoint(BB) && !BB.isLandingPad() &&
++                  BB.getExecutionCount() != BinaryBasicBlock::COUNT_NO_PROFILE;
++    const bool Unsupported = llvm::any_of(BB, [&](const MCInst &Inst) {
++      return MIB.isTailCall(Inst) || MIB.isIndirectBranch(Inst) ||
++             MIB.isInvoke(Inst);
++    });
++    F.Candidate &= !Unsupported;
++    F.Ordinary = !Unsupported && !BB.isLandingPad() && !BB.succ_empty() &&
++                 BB.getExecutionCount() != BinaryBasicBlock::COUNT_NO_PROFILE &&
++                 BB.landing_pads().empty() &&
++                 !llvm::any_of(BB, [&](const MCInst &Inst) {
++                   return MIB.isReturn(Inst);
++                 });
++    // CFG construction can leave unreachable padding after a terminator.
++    // Its nominal fall-through cannot explain a successor's excess outflow.
++    if (!BF.isEntryPoint(BB) && BB.pred_empty())
++      F.Ordinary = F.Candidate = false;
++    if (BF.isEntryPoint(BB))
++      F.In = BF.getExternEntryCount();
++  }
++  for (BinaryBasicBlock &BB : BF) {
++    auto BI = BB.branch_info_begin();
++    for (BinaryBasicBlock *Succ : BB.successors()) {
++      if (BI->Count != BinaryBasicBlock::COUNT_NO_PROFILE) {
++        Flow[&BB].Out = SaturatingAdd(Flow[&BB].Out, BI->Count);
++        Flow[Succ].In = SaturatingAdd(Flow[Succ].In, BI->Count);
++        Ceiling = std::max(Ceiling, BI->Count);
++      }
++      ++BI;
++    }
++  }
++}
++
++bool FunctionRepair::shouldRepair() const {
++  // Match the scope of the existing CFG diagnostic for the common case.
++  // Weight by executed instructions, using log scale to limit hot loop bias.
++  long double WeightedGap = 0;
++  long double WeightSum = 0;
++  for (const BinaryBasicBlock &BB : BF) {
++    const BlockFlow &F = Flow.find(&BB)->second;
++    if (!F.Candidate || !F.Ordinary || !F.Observed || !BB.getNumNonPseudos())
++      continue;
++    const uint64_t Max = std::max({F.In, F.Out, F.Observed});
++    const uint64_t Min = std::min({F.In, F.Out, F.Observed});
++    const long double Weight =
++        std::log1p((long double)F.Observed * BB.getNumNonPseudos());
++    WeightedGap += Weight * (Max - Min) / Max;
++    WeightSum += Weight;
++  }
++  return WeightSum > 0 &&
++         WeightedGap > WeightSum * opts::SparseRepairGapThreshold;
++}
++
++bool FunctionRepair::fillForward(BinaryBasicBlock &U) {
++  const BlockFlow &F = Flow[&U];
++  const uint64_t Available = std::max(F.In, F.Observed);
++  if (!F.Ordinary || Available <= F.Out)
++    return false;
++  BinaryBasicBlock *Missing = nullptr;
++  BinaryBasicBlock *Supported = nullptr;
++  unsigned MissingCount = 0;
++  for (BinaryBasicBlock *V : U.successors()) {
++    if (U.getBranchInfo(*V).Count != 0)
++      continue;
++    ++MissingCount;
++    Missing = V;
++    const BlockFlow &Target = Flow[V];
++    if (!V->getKnownExecutionCount() && !Target.In && !Target.Out)
++      continue;
++    // An unsupported or second active destination makes this ambiguous.
++    if (V == &U || !Target.Candidate || Supported)
++      return false;
++    if (V->getKnownExecutionCount() || Target.Out)
++      Supported = V;
++    else
++      return false;
++  }
++  if (MissingCount > 1) {
++    Missing = Supported;
++    if (!Missing || !Flow[Missing].Ordinary)
++      return false;
++  }
++  if (!Missing || Missing == &U || !Flow[Missing].Candidate)
++    return false;
++  const uint64_t Count = damp(Available - F.Out);
++  if (!Count)
++    return false;
++  add(U, *Missing, Count);
++  return true;
++}
++
++bool FunctionRepair::fillBackward(BinaryBasicBlock &V) {
++  const BlockFlow &F = Flow[&V];
++  if (!F.Candidate || !F.Ordinary || F.Out <= F.In)
++    return false;
++  BinaryBasicBlock *Missing = nullptr;
++  for (BinaryBasicBlock *U : V.predecessors()) {
++    if (U->getBranchInfo(V).Count != 0)
++      continue;
++    if (U == &V || !Flow[U].Ordinary || Missing)
++      return false;
++    Missing = U;
++  }
++  const uint64_t Count = damp(F.Out - F.In);
++  if (!Missing || !Count)
++    return false;
++  add(*Missing, V, Count);
++  return true;
++}
++
++bool FunctionRepair::bridge(BinaryBasicBlock &B) {
++  if (!Flow[&B].Candidate || !Flow[&B].Ordinary || B.getExecutionCount() != 0 ||
++      B.pred_size() != 1 || B.succ_size() != 1)
++    return false;
++  BinaryBasicBlock &U = **B.pred_begin();
++  BinaryBasicBlock &V = **B.succ_begin();
++  if (&U == &B || &V == &B || &U == &V || !Flow[&U].Ordinary ||
++      !Flow[&V].Ordinary || !Flow[&V].Candidate || U.getBranchInfo(B).Count ||
++      B.getBranchInfo(V).Count)
++    return false;
++  const BlockFlow &From = Flow[&U];
++  const BlockFlow &To = Flow[&V];
++  if (!From.Observed || !To.Observed || From.In <= From.Out || To.Out <= To.In)
++    return false;
++  // Multiple missing edges at both ends make assignment ambiguous even when
++  // the intermediate block itself has exactly one predecessor and successor.
++  if (llvm::count_if(U.branch_info(),
++                     [](const auto &BI) { return !BI.Count; }) != 1 ||
++      llvm::count_if(V.predecessors(), [&](const BinaryBasicBlock *Pred) {
++        return !Pred->getBranchInfo(V).Count;
++      }) != 1)
++    return false;
++  const uint64_t Count = damp(std::min(
++      {From.In - From.Out, To.Out - To.In, From.Observed, To.Observed}));
++  if (!Count)
++    return false;
++  add(U, B, Count);
++  add(B, V, Count);
++  return true;
++}
++
++RepairStats FunctionRepair::run() {
++  for (unsigned Iter = 0; Iter < opts::SparseRepairMaxIters; ++Iter) {
++    bool Changed = false;
++    // Resolve two-sided bridges before either one-sided sweep can consume
++    // their evidence. Each inferred edge is assigned at most once.
++    for (BinaryBasicBlock &BB : BF)
++      Changed |= bridge(BB);
++    for (BinaryBasicBlock &BB : BF)
++      Changed |= fillForward(BB);
++    for (BinaryBasicBlock &BB : BF)
++      Changed |= fillBackward(BB);
++    if (!Changed)
++      break;
++  }
++  for (BinaryBasicBlock &BB : BF)
++    Stats.Blocks += BB.getKnownExecutionCount() > Flow[&BB].Observed;
++  // A loop can make a once-entered function pass the block heat threshold.
++  // Keep the one-entry guard tunable for low-count profile experiments.
++  if (opts::SparseRepairProtectSplit &&
++      MaxObservedBlock >= opts::SparseRepairProtectMinCount &&
++      (BF.getKnownExecutionCount() != 1 ||
++       opts::SparseRepairProtectMinCount <= 1))
++    protectSplit();
++  return Stats;
++}
++
++void FunctionRepair::protectSplit() {
++  struct Protection {
++    BinaryBasicBlock *BB;
++    uint64_t Gap;
++    uint64_t Bytes;
++  };
++  SmallVector<Protection, 8> Candidates;
++  uint64_t HotBytes = 0;
++  auto Rejoins = [&](const BinaryBasicBlock &BB) {
++    if (!Flow[&BB].Ordinary)
++      return false;
++    auto IsHot = [&](const BinaryBasicBlock *Succ) {
++      return Flow[Succ].Ordinary && Succ->getKnownExecutionCount() > 0;
++    };
++    return llvm::any_of(BB.successors(), [&](const BinaryBasicBlock *Succ) {
++      return IsHot(Succ) ||
++             (Flow[Succ].Ordinary && llvm::any_of(Succ->successors(), IsHot));
++    });
++  };
++  for (BinaryBasicBlock &BB : BF) {
++    if (BB.getKnownExecutionCount()) {
++      HotBytes = SaturatingAdd(HotBytes, BB.estimateSize());
++      continue;
++    }
++    if (!Flow[&BB].Candidate || BB.getExecutionCount() != 0 ||
++        !BB.canOutline() || (opts::SparseRepairRequireRejoin && !Rejoins(BB)))
++      continue;
++    uint64_t Gap = 0;
++    for (const BinaryBasicBlock *Pred : BB.predecessors()) {
++      const BlockFlow &F = Flow[Pred];
++      if (F.Ordinary && F.In > F.Out && Pred->getKnownExecutionCount() &&
++          F.In - F.Out >= opts::SparseRepairProtectMinCount &&
++          static_cast<long double>(F.In - F.Out) / F.In >=
++              opts::SparseRepairUncertainRatio)
++        Gap = std::max(Gap, F.In - F.Out);
++    }
++    if (Gap) {
++      const uint64_t Bytes = BB.estimateSize();
++      if (Bytes && Bytes <= opts::SparseRepairMaxProtectBlockBytes)
++        Candidates.push_back({&BB, Gap, Bytes});
++    }
++  }
++  llvm::stable_sort(Candidates, [](const Protection &A, const Protection &B) {
++    return A.Gap > B.Gap;
++  });
++  long double Budget =
++      static_cast<long double>(HotBytes) * opts::SparseRepairMaxProtectRatio;
++  for (const Protection &Candidate : Candidates) {
++    if (Candidate.Bytes > Budget)
++      continue;
++    Candidate.BB->setCanOutline(false);
++    Budget -= Candidate.Bytes;
++    ++Stats.Protected;
++  }
++}
++
++} // namespace
++
++Error SparseProfileRepair::runOnFunctions(BinaryContext &BC) {
++  if (!opts::RepairSparseProfile || !BC.isELF() || !BC.HasRelocations)
++    return Error::success();
++  for (double Value : {opts::SparseRepairGapThreshold.getValue(),
++                       opts::SparseRepairDamping.getValue(),
++                       opts::SparseRepairUncertainRatio.getValue(),
++                       opts::SparseRepairMaxProtectRatio.getValue()})
++    if (!std::isfinite(Value) || Value < 0 || Value > 1)
++      return createStringError(inconvertibleErrorCode(),
++                               "sparse repair ratios must be in [0, 1]");
++
++  uint64_t Scanned = 0;
++  uint64_t RepairedFunctions = 0;
++  RepairStats Total;
++  for (auto &[Address, BF] : BC.getBinaryFunctions()) {
++    if (!shouldOptimize(BF) || !BC.shouldEmit(BF) || !BF.hasValidProfile() ||
++        !(BF.getProfileFlags() & BinaryFunction::PF_BRANCH) ||
++        BF.isMultiEntry() || BF.hasUnknownControlFlow())
++      continue;
++    ++Scanned;
++    FunctionRepair Repair(BF);
++    if (!Repair.shouldRepair())
++      continue;
++    const RepairStats Stats = Repair.run();
++    RepairedFunctions += Stats.Edges != 0;
++    Total.Edges += Stats.Edges;
++    Total.Blocks += Stats.Blocks;
++    Total.Protected += Stats.Protected;
++  }
++  BC.outs() << "BOLT-INFO: sparse-profile-repair: scanned=" << Scanned
++            << ", repaired_funcs=" << RepairedFunctions
++            << ", repaired_edges=" << Total.Edges
++            << ", repaired_blocks=" << Total.Blocks
++            << ", protected_split_blocks=" << Total.Protected << '\n';
++  return Error::success();
++}
++
++} // namespace bolt
++} // namespace llvm
+diff --git a/bolt/lib/Rewrite/BinaryPassManager.cpp b/bolt/lib/Rewrite/BinaryPassManager.cpp
+index 9bc3f1b..226d89b 100644
+--- a/bolt/lib/Rewrite/BinaryPassManager.cpp
++++ b/bolt/lib/Rewrite/BinaryPassManager.cpp
+@@ -34,6 +34,7 @@
+ #include "bolt/Passes/ReorderData.h"
+ #include "bolt/Passes/ReorderFunctions.h"
+ #include "bolt/Passes/RetpolineInsertion.h"
++#include "bolt/Passes/SparseProfileRepair.h"
+ #include "bolt/Passes/SplitFunctions.h"
+ #include "bolt/Passes/StokeInfo.h"
+ #include "bolt/Passes/TailDuplication.h"
+@@ -379,6 +380,7 @@ Error BinaryFunctionPassManager::runAllPasses(BinaryContext &BC) {
+   Manager.registerPass(
+       std::make_unique<EstimateEdgeCounts>(PrintEstimateEdgeCounts));
+ 
++  Manager.registerPass(std::make_unique<SparseProfileRepair>());
+   Manager.registerPass(std::make_unique<DynoStatsSetPass>());
+ 
+   Manager.registerPass(std::make_unique<AsmDumpPass>(),
+diff --git a/bolt/test/X86/sparse-profile-repair.s b/bolt/test/X86/sparse-profile-repair.s
+new file mode 100644
+index 0000000..5447c0d
+--- /dev/null
++++ b/bolt/test/X86/sparse-profile-repair.s
+@@ -0,0 +1,138 @@
++# REQUIRES: system-linux
++# RUN: llvm-mc -filetype=obj -triple x86_64-unknown-linux %s -o %t.o
++# RUN: %clang %cflags %t.o -o %t.exe -Wl,-q
++# RUN: link_fdata %s %t.exe %t.full.fdata
++# RUN: link_fdata %s %t.exe %t.sparse.fdata SPARSE
++# RUN: link_fdata %s %t.exe %t.once.fdata SINGLE
++# RUN: link_fdata %s %t.exe %t.evidence.fdata TARGET
++# RUN: llvm-objcopy --strip-symbol=.Eentry --strip-symbol=.Eother --strip-symbol=.Echoose --strip-symbol=.Ecold --strip-symbol=.Ehot --strip-symbol=.Eexit %t.exe
++# RUN: llvm-objcopy --strip-symbol=.Bentry --strip-symbol=.Bfrom --strip-symbol=.Bbridge --strip-symbol=.Bto --strip-symbol=.Bfromjump --strip-symbol=.Bbridgejump --strip-symbol=.Btojump --strip-symbol=.Bexit --strip-symbol=.Gentry --strip-symbol=.Ghot --strip-symbol=.Gbranch --strip-symbol=.Gzero1 --strip-symbol=.Gzero2 --strip-symbol=.Gcold %t.exe
++# RUN: llvm-bolt %t.exe --data=%t.full.fdata --bolt-info=0 --split-functions --split-strategy=profile2 -o %t.full.off
++# RUN: llvm-bolt %t.exe --data=%t.full.fdata --bolt-info=0 --split-functions --split-strategy=profile2 --repair-sparse-profile -o %t.full.on | FileCheck %s --check-prefix=FULL
++# RUN: cmp %t.full.off %t.full.on
++# RUN: llvm-bolt %t.exe --data=%t.sparse.fdata --bolt-info=0 --split-functions --split-strategy=profile2 --enable-bat --print-split --repair-sparse-profile -o %t.sparse.on | FileCheck %s --check-prefix=REPAIR
++# RUN: llvm-bolt %t.exe --data=%t.sparse.fdata --bolt-info=0 --split-functions --split-strategy=profile2 --repair-sparse-profile --sparse-repair-protect-split=false -o %t.sparse.unprotected | FileCheck %s --check-prefix=UNPROTECTED
++# RUN: %t.sparse.on
++# RUN: llvm-bolt %t.exe --data=%t.once.fdata --bolt-info=0 --split-functions --split-strategy=profile2 --repair-sparse-profile -o %t.once | FileCheck %s --check-prefix=ONCE
++# RUN: llvm-bolt %t.exe --data=%t.once.fdata --bolt-info=0 --split-functions --split-strategy=profile2 --repair-sparse-profile --sparse-repair-protect-min-count=1 -o %t.once.override | FileCheck %s --check-prefix=OVERRIDE
++# RUN: llvm-bolt %t.exe --data=%t.evidence.fdata --bolt-info=0 --repair-sparse-profile --reorder-blocks=none --enable-bat --print-normalized -o %t.evidence | FileCheck %s --check-prefix=EVIDENCE
++#
++# The two missing edges through bridge's zero-count relay are recovered
++# together. In guarded, the zero-count successor that loops back to hot code
++# stays hot. Its sibling ends in a return and stays cold.
++# FULL: sparse-profile-repair: scanned={{[0-9]+}}, repaired_funcs=0, repaired_edges=0, repaired_blocks=0, protected_split_blocks=0
++# REPAIR: sparse-profile-repair: scanned={{[0-9]+}}, repaired_funcs=1, repaired_edges=2, repaired_blocks=1, protected_split_blocks=1
++# REPAIR-LABEL: Binary Function "bridge" after split-functions
++# REPAIR: inferred count: 100
++# REPAIR: Exec Count : 100
++# REPAIR-NEXT: Input offset: 0x9
++# REPAIR-LABEL: Binary Function "guarded" after split-functions
++# REPAIR-NOT: HOT-COLD SPLIT POINT
++# REPAIR: movl{{.*}}$0xb
++# REPAIR: HOT-COLD SPLIT POINT
++# REPAIR: movl{{.*}}$0x16
++# UNPROTECTED: sparse-profile-repair: scanned={{[0-9]+}}, repaired_funcs=1, repaired_edges=2, repaired_blocks=1, protected_split_blocks=0
++# ONCE: sparse-profile-repair: scanned=1, repaired_funcs=0, repaired_edges=0, repaired_blocks=0, protected_split_blocks=0
++# OVERRIDE: sparse-profile-repair: scanned=1, repaired_funcs=0, repaired_edges=0, repaired_blocks=0, protected_split_blocks=1
++# EVIDENCE: sparse-profile-repair: scanned=1, repaired_funcs=1, repaired_edges=1
++# EVIDENCE-LABEL: Binary Function "evidence" after
++# EVIDENCE: jne [[HOT:\.L[^ ]+]]
++# EVIDENCE: Successors: [[HOT]] (inferred count: 100), {{.*}} (mispreds: 0, count: 0)
++#
++# FDATA: 0 [unknown] 0 1 bridge 0 0 100
++# FDATA: 1 bridge #.Bentry# 1 bridge #.Bfrom# 0 100
++# FDATA: 1 bridge #.Bfromjump# 1 bridge #.Bbridge# 0 100
++# FDATA: 1 bridge #.Bbridgejump# 1 bridge #.Bto# 0 100
++# FDATA: 1 bridge #.Btojump# 1 bridge #.Bexit# 0 100
++# FDATA: 0 [unknown] 0 1 guarded 0 0 100
++# FDATA: 1 guarded #.Gentry# 1 guarded #.Gcold# 0 0
++# FDATA: 1 guarded #.Gentry# 1 guarded #.Ghot# 0 100
++# FDATA: 1 guarded #.Gbranch# 1 guarded #.Gzero2# 0 100
++#
++# SPARSE: 0 [unknown] 0 1 bridge 0 0 100
++# SPARSE: 1 bridge #.Bentry# 1 bridge #.Bfrom# 0 100
++# SPARSE: 1 bridge #.Btojump# 1 bridge #.Bexit# 0 100
++# SPARSE: 0 [unknown] 0 1 guarded 0 0 100
++# SPARSE: 1 guarded #.Gentry# 1 guarded #.Ghot# 0 100
++# SINGLE: 0 [unknown] 0 1 guarded 0 0 1
++# SINGLE: 1 guarded #.Gentry# 1 guarded #.Ghot# 0 1
++# TARGET: 0 [unknown] 0 1 evidence 0 0 200
++# TARGET: 1 evidence #.Eentry# 1 evidence #.Eother# 0 100
++# TARGET: 1 evidence #.Eentry# 1 evidence #.Echoose# 0 100
++# TARGET: 1 evidence #.Eother# 1 evidence #.Ehot# 0 100
++# TARGET: 1 evidence #.Ehot# 1 evidence #.Eexit# 0 100
++
++  .text
++  .globl main
++  .type main,@function
++main:
++  xorl %eax, %eax
++  retq
++  .size main, .-main
++
++  .globl bridge
++  .type bridge,@function
++bridge:
++  xorl %eax, %eax
++.Bentry:
++  jmp .Bfrom
++.Bfrom:
++  addl $1, %eax
++.Bfromjump:
++  jmp .Bbridge
++.Bbridge:
++  addl $2, %eax
++.Bbridgejump:
++  jmp .Bto
++.Bto:
++  addl $3, %eax
++.Btojump:
++  jmp .Bexit
++.Bexit:
++  retq
++  .size bridge, .-bridge
++
++  .globl guarded
++  .type guarded,@function
++guarded:
++  .rept 48
++  addl $1, %eax
++  .endr
++  testl %edi, %edi
++.Gentry:
++  je .Gcold
++.Ghot:
++  testl %esi, %esi
++.Gbranch:
++  je .Gzero2
++.Gzero1:
++  movl $11, %eax
++  jmp .Ghot
++.Gzero2:
++  movl $22, %eax
++  retq
++.Gcold:
++  movl $33, %eax
++  retq
++  .size guarded, .-guarded
++
++  .globl evidence
++  .type evidence,@function
++evidence:
++  testl %edi, %edi
++.Eentry:
++  je .Eother
++.Echoose:
++  testl %esi, %esi
++  jne .Ehot
++.Ecold:
++  retq
++.Eother:
++  jmp .Ehot
++.Ehot:
++  jmp .Eexit
++.Eexit:
++  retq
++  .size evidence, .-evidence
++
++  .section .note.GNU-stack,"",@progbits

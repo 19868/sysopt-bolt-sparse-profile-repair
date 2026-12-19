@@ -1,0 +1,63 @@
+LLVM d3f567d2f1decfc82340d0a2ec796329d63489e9 | CPU 1 | 5 rounds
+llvm-bolt SHA256 f3982ecc7fc0ec7bd02986333db4702e36b737b57e030db4b1e8010c03b8920d
+PASS regression (17 RUN directives)
+Checking sqlite...
+BOLT-WARNING: debug info will be stripped from the binary. Use -update-debug-sections to keep it.
+BOLT-WARNING: ignoring symbol __bss_start at 0x53a1f8, which lies outside .bss
+BOLT-WARNING: split function detected on input : sqlite3_db_status.cold. The support is limited in relocation mode
+BOLT-WARNING: debug info will be stripped from the binary. Use -update-debug-sections to keep it.
+BOLT-WARNING: ignoring symbol __bss_start at 0x53a1f8, which lies outside .bss
+BOLT-WARNING: split function detected on input : sqlite3_db_status.cold. The support is limited in relocation mode
+BOLT-WARNING: debug info will be stripped from the binary. Use -update-debug-sections to keep it.
+BOLT-WARNING: ignoring symbol __bss_start at 0x53a1f8, which lies outside .bss
+BOLT-WARNING: split function detected on input : sqlite3_db_status.cold. The support is limited in relocation mode
+BOLT-WARNING: debug info will be stripped from the binary. Use -update-debug-sections to keep it.
+BOLT-WARNING: ignoring symbol __bss_start at 0x53a1f8, which lies outside .bss
+BOLT-WARNING: split function detected on input : sqlite3_db_status.cold. The support is limited in relocation mode
+Checking lua...
+BOLT-WARNING: debug info will be stripped from the binary. Use -update-debug-sections to keep it.
+BOLT-WARNING: ignoring symbol __bss_start at 0x4402f0, which lies outside .bss
+BOLT-WARNING: split function detected on input : luaD_throw.cold. The support is limited in relocation mode
+BOLT-WARNING: debug info will be stripped from the binary. Use -update-debug-sections to keep it.
+BOLT-WARNING: ignoring symbol __bss_start at 0x4402f0, which lies outside .bss
+BOLT-WARNING: split function detected on input : luaD_throw.cold. The support is limited in relocation mode
+BOLT-WARNING: debug info will be stripped from the binary. Use -update-debug-sections to keep it.
+BOLT-WARNING: ignoring symbol __bss_start at 0x4402f0, which lies outside .bss
+BOLT-WARNING: split function detected on input : luaD_throw.cold. The support is limited in relocation mode
+BOLT-WARNING: debug info will be stripped from the binary. Use -update-debug-sections to keep it.
+BOLT-WARNING: ignoring symbol __bss_start at 0x4402f0, which lies outside .bss
+BOLT-WARNING: split function detected on input : luaD_throw.cold. The support is limited in relocation mode
+Checking zstd...
+BOLT-WARNING: debug info will be stripped from the binary. Use -update-debug-sections to keep it.
+BOLT-WARNING: ignoring symbol __bss_start at 0x4cdf48, which lies outside .bss
+BOLT-WARNING: split function detected on input : ZSTD_createCDict_advanced2.cold. The support is limited in relocation mode
+BOLT-WARNING: debug info will be stripped from the binary. Use -update-debug-sections to keep it.
+BOLT-WARNING: ignoring symbol __bss_start at 0x4cdf48, which lies outside .bss
+BOLT-WARNING: split function detected on input : ZSTD_createCDict_advanced2.cold. The support is limited in relocation mode
+BOLT-WARNING: debug info will be stripped from the binary. Use -update-debug-sections to keep it.
+BOLT-WARNING: ignoring symbol __bss_start at 0x4cdf48, which lies outside .bss
+BOLT-WARNING: split function detected on input : ZSTD_createCDict_advanced2.cold. The support is limited in relocation mode
+BOLT-WARNING: debug info will be stripped from the binary. Use -update-debug-sections to keep it.
+BOLT-WARNING: ignoring symbol __bss_start at 0x4cdf48, which lies outside .bss
+BOLT-WARNING: split function detected on input : ZSTD_createCDict_advanced2.cold. The support is limited in relocation mode
+workload variant       median(s)  vs sparse  CFG disc.  CFG gap  wrong-FT  functions
+sqlite   Full=PASS No-Profile=PASS stdout SHA256=fe4d16c6b0460a7592bfdad9ccbc7ab6585144383bbed1b6d96eaa3b3c606143
+sqlite   original         0.8926
+sqlite   sparse          0.8696     +0.00%     97.22%  100.00%         0        437
+sqlite   fallthrough     0.8517     -2.77%     87.47%   31.50%       301        437
+sqlite   repair          0.8683     -1.97%     66.67%   38.34%        23        437
+lua      Full=PASS No-Profile=PASS stdout SHA256=18fc27a4e10858d231d11df38ddb9c13201f4648233e916d70d63d381f31099f
+lua      original         0.7296
+lua      sparse          0.7209     +0.00%     94.87%  100.00%         0        281
+lua      fallthrough     0.7104     -1.46%     54.66%   46.25%        80        281
+lua      repair          0.7252     +0.59%     33.33%   57.70%         5        281
+zstd     Full=PASS No-Profile=PASS stdout SHA256=4080c8ba3a32c5b07ef3995be63467cbfa14f1c06f6aefee7fdfc9ddcd206ea0
+zstd     original         1.4707
+zstd     sparse          1.4680     +0.00%     99.19%  100.00%         0        172
+zstd     fallthrough     1.4605     +0.57%     64.37%   26.65%        88        172
+zstd     repair          1.4588     +0.62%     83.33%  100.00%         3        172
+PASS all checks in 152.32s | results/summary.json
+
+real	2m34.349s
+user	0m0.032s
+sys	0m0.112s

@@ -1,0 +1,4 @@
+# Prebuilt Docker image (~191 MiB) is distributed via GitHub Release v1.0
+artifacts/project1-bolt-image.tar.gz
+__pycache__/
+*.pyc
